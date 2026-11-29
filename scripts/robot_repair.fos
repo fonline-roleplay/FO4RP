@@ -7,363 +7,268 @@
 #include "critter_status_h.fos"
 
 bool ltp_inited = false;
-void ltp_init () 
+
+void ltp_init()
 {
-	LTPREG ( LTP_ROBOT_REPAIR, process_robot_repair)
+	LTPREG( LTP_ROBOT_REPAIR, process_robot_repair )
 	ltp_inited = true;
 }
 
-void robotRepairSkill( Critter& cr, Critter& targetCr, bool alreadyAllowed ) 
+bool CanReachTarget( Critter& cr, Critter@ target )
 {
-	targetCr.StatBase[ST_VAR0] = cr.Id;
-	cr.StatBase[ST_VAR0] = targetCr.Id;
-	
-	if( targetCr.Id != cr.Id && targetCr.Stat[ST_CURRENT_HP] > -30 && !alreadyAllowed )
-	{
-		targetCr.ShowScreen (SCREEN_DIALOGBOX, 2, "answerRobotRepairSkill");
-		targetCr.Say (SAY_DIALOGBOX_TEXT, "You are being examined, proceed?");
-		targetCr.Say (SAY_DIALOGBOX_BUTTON( 0 ), "Yes");
-		targetCr.Say (SAY_NETMSG, "You are being examined.");
-	}
-	else
-	{
-		answerRobotRepairSkill (targetCr, 0, "");
-	}
+	if( !valid( target ) )
+		return false;
+	if( cr.Id == target.Id )
+		return true;
+
+	uint mapId = cr.GetMapId();
+	return mapId != 0 && mapId == target.GetMapId() &&
+		GetDistantion( cr.HexX, cr.HexY, target.HexX, target.HexY ) <= 1;
 }
 
-string state_generator( bool flag, bool tool )
+class MenuRobotRepair: CenteredMenuHandler
 {
-	if( flag ) 
-	{
-		if( tool )
-		{
-			return "FIX";
-		}
+	uint targetId;
+	bool inspectLimbs;
+	string state;
 
-		return "NO WELDING";
+	MenuRobotRepair( Critter& target )
+	{
+		targetId = target.Id;
+		inspectLimbs = false;
 	}
-	return "OK";
-}
 
-void answerRobotRepairSkill( Critter& targetCr, uint answerI, string& answerS ) 
-{
-	Critter@ cr = GetCritter (targetCr.StatBase [ST_VAR0]);
-	if ( !valid( cr ) )
+	bool MenuUpdate( Critter& cr, iDialogBox& menu )
 	{
-		return;
-	}
-	
-	bool useOnSelf = (cr.Id == targetCr.Id);
-	
-	uint16 statusFlag = targetCr.StatBase[ ST_CRSTATUS ];
-	
-	bool welder = (cr.CountItem (PID_WELDING) > 0);
-	bool spareParts = (cr.CountItem (PID_IRON_PARTS) > 0);
-	
-	
-	bool isDamaged = false;
-	string state = "Status report: ";
-	
-	int maxHP = targetCr.Stat[ ST_MAX_LIFE ] + targetCr.Stat[ ST_MAX_LIFE_EXT ];
-	
-	if (!isDamaged)
-	{
-		state += "no serious damage";
-	}
-	
-	cr.StatBase [ST_VAR0] = targetCr.Id;
-	
-	bool heavy = FLAG(statusFlag, CR_STATUS_HEAVY_DMG);
-	bool bullets = FLAG(statusFlag, CR_STATUS_BULLET_OVER);
-	if( heavy )
-	{
-		state += ", hull damage signs";
-	}
-	
-	if( bullets )
-	{
-		state += ", bullet holes";
-	}
-	
-	cr.ShowScreen( SCREEN_DIALOGBOX, 4, "answerRobotRepair1" );
-	cr.Say( SAY_DIALOGBOX_TEXT, state);
-	cr.Say( SAY_DIALOGBOX_BUTTON( 0 ), state_generator(heavy,welder) + " - hull" );
-	cr.Say( SAY_DIALOGBOX_BUTTON( 1 ), state_generator(bullets,welder) + " - bullet holes" );
-	cr.Say( SAY_DIALOGBOX_BUTTON( 2 ), ( spareParts ? "use" : "no" ) + " spare parts" );
-	cr.Say (SAY_DIALOGBOX_BUTTON( 3 ), "inspect limbs");
-}
+		Critter@ target = GetCritter( targetId );
+		if( !CanReachTarget( cr, target ) )
+			return false;
 
-void answerRobotRepair1 (Critter& player, uint answerI, string& answerS) 
-{
-	Critter@ targetCr = GetCritter (player.Stat [ST_VAR0]);
-	if (!valid(targetCr)) return;
-	
-	uint16 statusFlag = targetCr.StatBase[ ST_CRSTATUS ];
-	bool useOnSelf = (player.Id == targetCr.Id);
-	
-	int sk = player.Skill [SK_REPAIR];
-	
-	bool welder = (player.CountItem (PID_WELDING) > 0);
-	bool spareParts = (player.CountItem (PID_IRON_PARTS) > 0);
-	
-	if (answerI == 0 && welder && FLAG(statusFlag, CR_STATUS_HEAVY_DMG))
-	{
-		if (useOnSelf && player.ParamBase [BP_ROBOT_SELF_REPAIR] == 0)
+		bool canSelfRepair = cr.Id != target.Id || cr.ParamBase[ BP_ROBOT_SELF_REPAIR ] != 0;
+		if( inspectLimbs )
+			return UpdateLimbs( cr, target, menu, canSelfRepair );
+
+		uint16 status = target.StatBase[ ST_CRSTATUS ];
+		bool hullDamaged = FLAG( status, CR_STATUS_HEAVY_DMG );
+		bool bulletHoles = FLAG( status, CR_STATUS_BULLET_OVER );
+		bool welder = cr.CountItem( PID_WELDING ) > 0;
+		bool spareParts = cr.CountItem( PID_IRON_PARTS ) > 0;
+
+		state = "";
+		if( hullDamaged )
+			state += STR_INSERT_TEXT_LINE( STR_ROBOT_REPAIR_HULL_DAMAGE );
+		if( bulletHoles )
+			state += ( hullDamaged ? ", " : "" ) + STR_INSERT_TEXT_LINE( STR_ROBOT_REPAIR_HOLES_DAMAGE );
+		if( !hullDamaged && !bulletHoles )
+			state += STR_INSERT_TEXT_LINE( STR_ROBOT_REPAIR_NO_DAMAGE );
+
+		if( PartButton( menu, STR_INSERT_TEXT_LINE( STR_ROBOT_REPAIR_HULL ), WeldingStatus( hullDamaged, welder ) ) && hullDamaged && welder )
+			Weld( cr, target, canSelfRepair, CR_STATUS_HEAVY_DMG, STR_ROBOT_REPAIR_WELD_HULL, STR_ROBOT_REPAIR_HULL_FIXED );
+		if( PartButton( menu, STR_INSERT_TEXT_LINE( STR_ROBOT_REPAIR_HOLES ), WeldingStatus( bulletHoles, welder ) ) && bulletHoles && welder )
+			Weld( cr, target, canSelfRepair, CR_STATUS_BULLET_OVER, STR_ROBOT_REPAIR_WELD_HOLES, STR_ROBOT_REPAIR_HOLES_FIXED );
+		if( PartButton( menu, STR_INSERT_ITEM_LINE( PID_IRON_PARTS * 100 ), spareParts ? STR_REPAIR_MENU_REPAIR : STR_NONE ) && spareParts )
 		{
-			player.Say (SAY_NETMSG, "Your manipulators won't able to use welding");
-			robotRepairSkill (player, targetCr, true);
+			if( !canSelfRepair )
+				cr.SayMsg( SAY_NETMSG, TEXTMSG_TEXT, STR_ROBOT_REPAIR_CANNOT_SELF_REPAIR );
+			else if( StartMaintenance( cr, target ) )
+				return false;
 		}
-		else
-		{
-			player.Say (SAY_EMOTE, "welding hull");
-			if (sk > Random (0, 140))
-			{
-				ChangeStatus( targetCr, CR_STATUS_HEAVY_DMG, 0, false );
-				player.Say (SAY_NETMSG, "Hull damage fixed successfully.");
-			}
-			else
-			{
-				targetCr.StatBase[ ST_CURRENT_HP ] -= Random (1, 16);
-				player.Say (SAY_NETMSG, "You just made things worse.");
-			}
-			robotRepairSkill (player, targetCr, true);
-		}
+		if( menu.ButtonMsg( STR_ROBOT_REPAIR_INSPECT ) )
+			inspectLimbs = true;
+		return !menu.ButtonMsg( STR_CLOSE_MENU_BUTTON );
 	}
-	else if (answerI == 0)
+
+	string@ Description( Critter& cr )
 	{
-		robotRepairSkill (player, targetCr, true);
+		return "$descMenu " + state;
 	}
-	
-	if (answerI == 1 && welder && FLAG(statusFlag, CR_STATUS_BULLET_OVER))
+
+	int getDescriptionFile()
 	{
-		if (useOnSelf && player.ParamBase [BP_ROBOT_SELF_REPAIR] == 0)
-		{
-			player.Say (SAY_NETMSG, "Your manipulators won't able to use welding");
-			robotRepairSkill (player, targetCr, true);
-		}
-		else
-		{
-			player.Say (SAY_EMOTE, "welding holes");
-			if (sk > Random (0, 140))
-			{
-				ChangeStatus( targetCr, CR_STATUS_BULLET_OVER, 0, false );
-				player.Say (SAY_NETMSG, "Bullet holes fixed successfully.");
-			}
-			else
-			{
-				targetCr.StatBase[ ST_CURRENT_HP ] -= Random (1, 16);
-				player.Say (SAY_NETMSG, "You just made things worse.");
-			}
-			robotRepairSkill (player, targetCr, true);
-		}
+		return TEXTMSG_TEXT;
 	}
-	else if (answerI == 1)
+
+	int getDescriptionLine()
 	{
-		robotRepairSkill (player, targetCr, true);
+		return STR_ROBOT_REPAIR_REPORT;
 	}
-	
-	if (answerI == 2 && spareParts)
+
+	bool ShouldRedraw( Critter& cr )
 	{
-		if (useOnSelf && player.ParamBase [BP_ROBOT_SELF_REPAIR] == 0)
+		return CanReachTarget( cr, GetCritter( targetId ) );
+	}
+
+	bool UpdateLimbs( Critter& cr, Critter& target, iDialogBox& menu, bool canSelfRepair )
+	{
+		const int[] damageTypes = { DAMAGE_EYE, DAMAGE_RIGHT_ARM, DAMAGE_LEFT_ARM, DAMAGE_RIGHT_LEG, DAMAGE_LEFT_LEG };
+		const int[] names = { STR_ROBOT_REPAIR_SENSORS, STR_ROBOT_REPAIR_RIGHT_ARM, STR_ROBOT_REPAIR_LEFT_ARM, STR_ROBOT_REPAIR_RIGHT_LEG, STR_ROBOT_REPAIR_LEFT_LEG };
+		state = "";
+		bool damaged = false;
+
+		for( uint i = 0; i < damageTypes.length(); i++ )
 		{
-			player.Say (SAY_NETMSG, "Your manipulators won't able to self repair");
-			robotRepairSkill (player, targetCr, true);
-		}
-		else
-		{
-			int i = 0;
-			while (i < 7)
+			int damage = damageTypes[i];
+			bool needsRepair = target.Damage[ damage ] > 0;
+			if( needsRepair )
 			{
-				player.Animate (ANIM1_UNARMED, ANIM2_USE, null, false, true);
-				i ++;
+				if( damaged )
+					state += ", ";
+				state += STR_INSERT_TEXT_LINE( names[i] );
+				damaged = true;
 			}
-			player.Say (SAY_EMOTE, "fixing");
-			if (!ltp_inited) ltp_init ();
-			StartProcess (player, LTP_ROBOT_REPAIR, 10*1000);
+
+			if( PartButton( menu, STR_INSERT_TEXT_LINE( names[i] ), needsRepair ? STR_REPAIR_MENU_REPAIR : STR_ROBOT_REPAIR_OK ) )
+			{
+				if( needsRepair )
+					RepairLimb( cr, target, damage, canSelfRepair );
+				inspectLimbs = false;
+				return true;
+			}
+		}
+		if( !damaged )
+			state += STR_INSERT_TEXT_LINE( STR_ROBOT_REPAIR_ALL_GOOD );
+
+		if( menu.ButtonMsg( STR_RETURN ) )
+			inspectLimbs = false;
+		return !menu.ButtonMsg( STR_CLOSE_MENU_BUTTON );
+	}
+
+	bool PartButton( iDialogBox& menu, const string&in name, int status )
+	{
+		return menu.ButtonMsg( STR_TERMINAL_MENU_STATE_BTN,
+			"$name" + name + "$state" + STR_INSERT_TEXT_LINE( status ) );
+	}
+
+	int WeldingStatus( bool damaged, bool welder )
+	{
+		return !damaged ? STR_ROBOT_REPAIR_OK : ( welder ? STR_REPAIR_MENU_REPAIR : STR_ROBOT_REPAIR_NO_WELDER );
+	}
+
+	void Weld( Critter& cr, Critter& target, bool canSelfRepair, uint16 status, int action, int success )
+	{
+		if( !canSelfRepair )
+		{
+			cr.SayMsg( SAY_NETMSG, TEXTMSG_TEXT, STR_ROBOT_REPAIR_CANNOT_SELF_WELD );
 			return;
 		}
-		robotRepairSkill (player, targetCr, true);
-	}
-	
-	if (answerI == 3)
-	{
-		bool damages = false;
-		string state = "Status report: ";
 
-		if (targetCr.Damage [DAMAGE_EYE] > 0) {state+="damaged sensors, "; damages = true;}
-		if (targetCr.Damage [DAMAGE_RIGHT_ARM] > 0) {state += "right manipulator, "; damages = true;}
-		if (targetCr.Damage [DAMAGE_LEFT_ARM] > 0) {state += "left manipulator, "; damages = true;}
-		if (targetCr.Damage [DAMAGE_RIGHT_LEG] > 0) {state += "right servo, "; damages = true;}
-		if (targetCr.Damage [DAMAGE_LEFT_LEG] > 0) {state += "left servo"; damages = true;}
-		
-		if (!damages) state += " all good.";
-		
-		player.ShowScreen (SCREEN_DIALOGBOX, 6, "answerRobotRepairCripple");
-		if (targetCr.Damage [DAMAGE_EYE] > 0) player.Say (SAY_DIALOGBOX_BUTTON (0), "fix - sensors");
-		else player.Say (SAY_DIALOGBOX_BUTTON (0), "OK - sensors");
-		if (targetCr.Damage [DAMAGE_RIGHT_ARM] > 0) player.Say (SAY_DIALOGBOX_BUTTON (1), "fix - right manipulator");
-		else player.Say (SAY_DIALOGBOX_BUTTON (1), "OK - r. manipulator");
-		if (targetCr.Damage [DAMAGE_LEFT_ARM] > 0) player.Say (SAY_DIALOGBOX_BUTTON (2), "fix - left manipulator");
-		else player.Say (SAY_DIALOGBOX_BUTTON (2), "OK - l. manipulator");
-		if (targetCr.Damage [DAMAGE_RIGHT_LEG] > 0) player.Say (SAY_DIALOGBOX_BUTTON (3), "fix - right servo");
-		else player.Say (SAY_DIALOGBOX_BUTTON (3), "OK - r. servo");
-		if (targetCr.Damage [DAMAGE_LEFT_LEG] > 0) player.Say (SAY_DIALOGBOX_BUTTON (4), "fix - left servo");
-		else player.Say (SAY_DIALOGBOX_BUTTON (4), "OK - l. servo");
-		player.Say (SAY_DIALOGBOX_BUTTON (5), "main menu");
+		cr.SayMsg( SAY_EMOTE, TEXTMSG_TEXT, action );
+		if( cr.Skill[ SK_REPAIR ] > Random( 0, 140 ) )
+		{
+			ChangeStatus( target, status, 0, false );
+			cr.SayMsg( SAY_NETMSG, TEXTMSG_TEXT, success );
+		}
+		else
+		{
+			target.StatBase[ ST_CURRENT_HP ] -= Random( 1, 16 );
+			cr.SayMsg( SAY_NETMSG, TEXTMSG_TEXT, STR_ROBOT_REPAIR_WELD_FAILED );
+		}
+	}
+
+	void RepairLimb( Critter& cr, Critter& target, int damage, bool canSelfRepair )
+	{
+		if( !canSelfRepair )
+		{
+			cr.SayMsg( SAY_NETMSG, TEXTMSG_TEXT, STR_ROBOT_REPAIR_CANNOT_SELF_REPAIR );
+			return;
+		}
+
+		bool sensors = damage == DAMAGE_EYE;
+		uint16 partPid = sensors ? PID_MOTION_SENSOR : PID_CRAFT_M_STEL;
+		if( cr.CountItem( partPid ) == 0 )
+		{
+			cr.SayMsg( SAY_NETMSG, TEXTMSG_TEXT, STR_HAVENT, "$description" + STR_INSERT_ITEM_LINE( partPid * 100 ) );
+			return;
+		}
+
+		if( cr.Skill[ SK_REPAIR ] > Random( 0, 120 ) )
+		{
+			if( !cr.DeleteItem( partPid, 1 ) )
+			{
+				cr.SayMsg( SAY_NETMSG, TEXTMSG_TEXT, STR_HAVENT, "$description" + STR_INSERT_ITEM_LINE( partPid * 100 ) );
+				return;
+			}
+			target.DamageBase[ damage ] = 0;
+			cr.SayMsg( SAY_NETMSG, TEXTMSG_TEXT, sensors ? STR_ROBOT_REPAIR_SENSORS_FIXED : STR_ROBOT_REPAIR_LIMB_FIXED );
+		}
+		else
+		{
+			cr.SayMsg( SAY_NETMSG, TEXTMSG_TEXT, sensors ? STR_ROBOT_REPAIR_SENSOR_FAILED : STR_ROBOT_REPAIR_REPAIR_FAILED );
+		}
+	}
+
+	bool StartMaintenance( Critter& cr, Critter& target )
+	{
+		if( !ltp_inited )
+			ltp_init();
+		if( !StartProcess( cr, LTP_ROBOT_REPAIR, int( target.Id ), 10 * 1000 ) )
+			return false;
+
+		for( int i = 0; i < 7; i++ )
+			cr.Animate( ANIM1_UNARMED, ANIM2_USE, null, false, true );
+		cr.SayMsg( SAY_EMOTE, TEXTMSG_TEXT, STR_ROBOT_REPAIR_MAINTAINING );
+		return true;
 	}
 }
 
-void answerRobotRepairCripple (Critter& player, uint answerI, string& answerS) 
+void StartMenuRobotRepair( Critter& cr, Critter& target )
 {
-	Critter@ targetCr = GetCritter (player.Stat [ST_VAR0]);
-	if (!valid(targetCr)) return;
-	
-	bool useOnSelf = (player.Id == targetCr.Id);
-	
-	bool mechDetail = (player.CountItem (PID_CRAFT_M_STEL) > 0);
-	bool motionSensor = (player.CountItem (PID_MOTION_SENSOR) > 0);
-	
-	int sk = player.Skill [SK_REPAIR];
-	
-	if( answerI == 5 )
-	{
-		robotRepairSkill (player, targetCr, true);
+	if( CanReachTarget( cr, target ) )
+		OpenMenu( cr, "RobotRepair", MenuRobotRepair( target ) );
+}
+
+void robotRepairSkill( Critter& cr, Critter& targetCr, bool alreadyAllowed )
+{
+	if( !CanReachTarget( cr, targetCr ) )
 		return;
-	}
-	
-	if (useOnSelf && player.ParamBase [BP_ROBOT_SELF_REPAIR] == 0)
+
+	if( targetCr.Id != cr.Id && targetCr.IsPlayer() && targetCr.Stat[ ST_CURRENT_HP ] > -30 && !alreadyAllowed )
 	{
-		player.Say (SAY_NETMSG, "Your manipulators won't able to self repair");
-		answerRobotRepair1 (player, 2, "");
+		targetCr.StatBase[ ST_VAR0 ] = cr.Id;
+		targetCr.ShowScreen( SCREEN_DIALOGBOX, 2, "answer_RobotRepairSkill" );
+		targetCr.SayMsg( SAY_DIALOGBOX_TEXT, TEXTMSG_TEXT, STR_BEING_EXAMINED_PROMPT );
+		targetCr.SayMsg( SAY_DIALOGBOX_BUTTON( 0 ), TEXTMSG_TEXT, STR_AGREE_EXAMINATION );
+		targetCr.SayMsg( SAY_DIALOGBOX_BUTTON( 1 ), TEXTMSG_TEXT, STR_RESIST_EXAMINATION );
+		targetCr.SayMsg( SAY_NETMSG, TEXTMSG_TEXT, STR_BEING_EXAMINED );
+		cr.SayMsg( SAY_NETMSG, TEXTMSG_TEXT, STR_WAITING_FOR_PATIENT );
 	}
 	else
 	{
-	
-		if (answerI == 0 && targetCr.Damage [DAMAGE_EYE] > 0)
-		{
-			if (!motionSensor)
-			{
-				player.Say (SAY_NETMSG, "You need motion sensor.");
-				robotRepairSkill (player, targetCr, true);
-			}
-			else
-			{
-				if (sk > Random (0, 120))
-				{
-					targetCr.DamageBase [DAMAGE_EYE] = 0;
-					player.Say (SAY_NETMSG, "You've fixed motion sensors.");
-				}
-				else
-				{
-					player.Say (SAY_NETMSG, "You failed.");
-				}
-			}
-		}
-		
-		if (answerI == 1 && targetCr.Damage [DAMAGE_RIGHT_ARM] > 0)
-		{
-			if (!mechDetail)
-			{
-				player.Say (SAY_NETMSG, "You need composite mechanism for that.");
-				robotRepairSkill (player, targetCr, true);
-			}
-			else
-			{
-				if (sk > Random (0, 120))
-				{
-					targetCr.DamageBase [DAMAGE_RIGHT_ARM] = 0;
-					player.Say (SAY_NETMSG, "Successful repair.");
-				}
-				else
-				{
-					player.Say (SAY_NETMSG, "You did nothing usefull, try again.");
-				}
-			}
-		}
-		
-		if (answerI == 2 && targetCr.Damage [DAMAGE_LEFT_ARM] > 0)
-		{
-			if (!mechDetail)
-			{
-				player.Say (SAY_NETMSG, "You need composite mechanism for that.");
-				robotRepairSkill (player, targetCr, true);
-			}
-			else
-			{
-				if (sk > Random (0, 120))
-				{
-					targetCr.DamageBase [DAMAGE_LEFT_ARM] = 0;
-					player.Say (SAY_NETMSG, "Successful repair.");
-				}
-				else
-				{
-					player.Say (SAY_NETMSG, "You did nothing usefull, try again.");
-				}
-			}
-		}
-		
-		if (answerI == 3 && targetCr.Damage [DAMAGE_RIGHT_LEG] > 0)
-		{
-			if (!mechDetail)
-			{
-				player.Say (SAY_NETMSG, "You need composite mechanism for that.");
-				robotRepairSkill (player, targetCr, true);
-			}
-			else
-			{
-				if (sk > Random (0, 120))
-				{
-					targetCr.DamageBase [DAMAGE_RIGHT_LEG] = 0;
-					player.Say (SAY_NETMSG, "Successful repair.");
-				}
-				else
-				{
-					player.Say (SAY_NETMSG, "You did nothing usefull, try again.");
-				}
-			}
-		}
-		
-		if (answerI == 4 && targetCr.Damage [DAMAGE_LEFT_LEG] > 0)
-		{
-			if (!mechDetail)
-			{
-				player.Say (SAY_NETMSG, "You need composite mechanism for that.");
-				robotRepairSkill (player, targetCr, true);
-			}
-			else
-			{
-				if (sk > Random (0, 120))
-				{
-					targetCr.DamageBase [DAMAGE_LEFT_LEG] = 0;
-					player.Say (SAY_NETMSG, "Successful repair.");
-				}
-				else
-				{
-					player.Say (SAY_NETMSG, "You did nothing usefull, try again.");
-				}
-			}
-		}
-		robotRepairSkill (player, targetCr, true);
+		StartMenuRobotRepair( cr, targetCr );
 	}
 }
 
-uint process_robot_repair ( Critter@ cr, int& param0, int& param1, int& param2 ) 
+void answer_RobotRepairSkill( Critter& targetCr, uint answerI, string& answerS )
 {
-	LTPROCESSD (LTP_ROBOT_REPAIR)
-	Critter@ targetCr = GetCritter (cr.Stat [ST_VAR0]);
-	
-	int sk = cr.Skill [SK_REPAIR];
-	
-	if (sk > Random (0, 80))
+	Critter@ cr = GetCritter( targetCr.StatBase[ ST_VAR0 ] );
+	if( !valid( cr ) )
+		return;
+	if( answerI == 0 )
+		StartMenuRobotRepair( cr, targetCr );
+	else if( answerI == 1 )
+		cr.SayMsg( SAY_NETMSG, TEXTMSG_TEXT, STR_TARGET_RESIST );
+}
+
+uint process_robot_repair( Critter@ cr, int& param0, int& param1, int& param2 )
+{
+	LTPROCESSD( LTP_ROBOT_REPAIR )
+	if( !valid( cr ) )
+		return 0;
+
+	Critter@ targetCr = GetCritter( uint( param0 ) );
+	if( !CanReachTarget( cr, targetCr ) || cr.CountItem( PID_IRON_PARTS ) == 0 )
+		return 0;
+
+	if( cr.Skill[ SK_REPAIR ] > Random( 0, 80 ) )
 	{
 		targetCr.ToLife();
-		targetCr.ParamBase[ ST_CURRENT_HP ] = ( targetCr.Stat[ ST_MAX_LIFE ] + targetCr.Stat[ ST_MAX_LIFE ] );
-		cr.DeleteItem(PID_IRON_PARTS, 1);
-		cr.Say (SAY_NETMSG, "Maintenance complete.");
+		targetCr.ParamBase[ ST_CURRENT_HP ] = targetCr.Stat[ ST_MAX_LIFE ] + targetCr.Stat[ ST_MAX_LIFE ];
+		cr.DeleteItem( PID_IRON_PARTS, 1 );
+		cr.SayMsg( SAY_NETMSG, TEXTMSG_TEXT, STR_ROBOT_REPAIR_MAINTENANCE_DONE );
 	}
 	else
 	{
-		cr.Say (SAY_NETMSG, "You did nothing usefull, try again.");
+		cr.SayMsg( SAY_NETMSG, TEXTMSG_TEXT, STR_ROBOT_REPAIR_REPAIR_FAILED );
 	}
 	return 0;
 }
